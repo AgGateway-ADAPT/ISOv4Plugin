@@ -415,7 +415,7 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
 
                         //The mapper's interpolator holds per-enumeration state, so split operations must not share one.
                         SpatialRecordMapper spatialMapper = new SpatialRecordMapper(new RepresentationValueInterpolator(suppressDataInterpolation), sectionMapper, workingDataMapper, TaskDataMapper);
-                        List<(DateTime Start, DateTime? Stop)> allocationWindows = GetDeviceAllocationWindows(loggedTask, dvc);
+                        List<TimeWindow> allocationWindows = GetDeviceAllocationWindows(loggedTask, dvc);
                         if (allocationWindows == null)
                         {
                             operationData.GetSpatialRecords = () => spatialMapper.Map(isoRecords, workingDatas, productAllocations);
@@ -460,11 +460,11 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
         /// Returns the task's device allocation (DAN) time windows for the device, or null if the task has none for it.
         /// A device with no allocations is not filtered.
         /// </summary>
-        private static List<(DateTime Start, DateTime? Stop)> GetDeviceAllocationWindows(ISOTask loggedTask, ISODevice dvc)
+        private static List<TimeWindow> GetDeviceAllocationWindows(ISOTask loggedTask, ISODevice dvc)
         {
             var windows = loggedTask?.DeviceAllocations?
                 .Where(d => d.DeviceIdRef == dvc.DeviceId && d.AllocationStamp?.Start != null)
-                .Select(d => (d.AllocationStamp.Start.Value, d.AllocationStamp.Stop))
+                .Select(d => new TimeWindow(d.AllocationStamp.Start.Value, d.AllocationStamp.Stop))
                 .ToList();
             return windows != null && windows.Any() ? windows : null;
         }
@@ -480,7 +480,7 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
         private IEnumerable<SpatialRecord> DropEmptyRecordsOutsideAllocations(
             IEnumerable<SpatialRecord> records,
             IList<WorkingData> workingDatas,
-            List<(DateTime Start, DateTime? Stop)> windows)
+            IList<TimeWindow> windows)
         {
             List<NumericWorkingData> primaryMeters = workingDatas.OfType<NumericWorkingData>()
                 .Where(w => w.Representation?.Code != null && _primaryRepresentationCodes.Contains(w.Representation.Code))
@@ -490,7 +490,7 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
                 return records;
             }
 
-            return records.Where(r => IsWithinDeviceAllocationWindows(r.Timestamp, windows) || HasNonzeroPrimaryValue(r, primaryMeters));
+            return records.Where(r => windows.Any(w => w.Contains(r.Timestamp, TaskDataMapper.TimezoneOffset)) || HasNonzeroPrimaryValue(r, primaryMeters));
         }
 
         private static bool HasNonzeroPrimaryValue(SpatialRecord record, List<NumericWorkingData> primaryMeters)
@@ -507,28 +507,46 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
             return false;
         }
 
-        private bool IsWithinDeviceAllocationWindows(DateTime timestamp, IList<(DateTime Start, DateTime? Stop)> windows)
+        /// <summary>
+        /// A span of time during which a device is allocated to a task.  Start and Stop come from the ISO allocation stamp:
+        /// a value with a UTC designator is parsed as UTC; one without is wall-clock time like the record timestamps.
+        /// A missing Stop means the window is open-ended.
+        /// </summary>
+        private class TimeWindow
         {
-            foreach (var window in windows)
+            //Windows are padded by this much on each side.  Consecutive windows for a device are often
+            //separated by a few seconds and the stamps are not aligned to the record timestamps, so without padding
+            //an empty record in the gap would be dropped.
+            private static readonly TimeSpan Tolerance = TimeSpan.FromSeconds(5);
+
+            public TimeWindow(DateTime start, DateTime? stop)
             {
-                // Allocation times with a UTC designator are parsed as UTC; record times are device local times.
-                // Compare in UTC when we can, and treat the record as in-window if we cannot compare reliably.
-                DateTime recordTime = timestamp;
-                if (window.Start.Kind == DateTimeKind.Utc)
+                Start = start;
+                Stop = stop;
+            }
+
+            public DateTime Start { get; }
+            public DateTime? Stop { get; }
+
+            /// <summary>
+            /// True if the record timestamp (device local time) falls within the window, allowing for the tolerance.
+            /// If the window is in UTC and the time zone offset is unknown we cannot compare reliably, so we return true.
+            /// </summary>
+            public bool Contains(DateTime recordTimestamp, TimeSpan? timezoneOffset)
+            {
+                DateTime recordTime = recordTimestamp;
+                if (Start.Kind == DateTimeKind.Utc)
                 {
-                    if (!TaskDataMapper.TimezoneOffset.HasValue)
+                    if (!timezoneOffset.HasValue)
                     {
                         return true;
                     }
-                    recordTime = new DateTimeOffset(timestamp.Year, timestamp.Month, timestamp.Day, timestamp.Hour, timestamp.Minute, timestamp.Second, timestamp.Millisecond, TaskDataMapper.TimezoneOffset.Value).UtcDateTime;
+                    recordTime = new DateTimeOffset(recordTimestamp.Year, recordTimestamp.Month, recordTimestamp.Day, recordTimestamp.Hour, recordTimestamp.Minute, recordTimestamp.Second, recordTimestamp.Millisecond, timezoneOffset.Value).UtcDateTime;
                 }
 
-                if (recordTime >= window.Start && (!window.Stop.HasValue || recordTime <= window.Stop.Value))
-                {
-                    return true;
-                }
+                return recordTime >= Start - Tolerance &&
+                       (!Stop.HasValue || recordTime <= Stop.Value + Tolerance);
             }
-            return false;
         }
 
         private List<List<string>> SplitElementsByProductProperties(Dictionary<string, List<ISOProductAllocation>> productAllocations, HashSet<string> loggedDeviceElementIds, ISODevice dvc)
