@@ -11,6 +11,7 @@ using AgGateway.ADAPT.ApplicationDataModel.Common;
 using AgGateway.ADAPT.ApplicationDataModel.Equipment;
 using AgGateway.ADAPT.ApplicationDataModel.LoggedData;
 using AgGateway.ADAPT.ApplicationDataModel.Products;
+using AgGateway.ADAPT.ApplicationDataModel.Representations;
 using AgGateway.ADAPT.ApplicationDataModel.Shapes;
 using AgGateway.ADAPT.ISOv4Plugin.ExtensionMethods;
 using AgGateway.ADAPT.ISOv4Plugin.ISOEnumerations;
@@ -414,7 +415,16 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
 
                         //The mapper's interpolator holds per-enumeration state, so split operations must not share one.
                         SpatialRecordMapper spatialMapper = new SpatialRecordMapper(new RepresentationValueInterpolator(suppressDataInterpolation), sectionMapper, workingDataMapper, TaskDataMapper);
-                        operationData.GetSpatialRecords = () => spatialMapper.Map(isoRecords, workingDatas, productAllocations);
+                        List<TimeWindow> allocationWindows = GetDeviceAllocationWindows(loggedTask, dvc);
+                        if (allocationWindows == null)
+                        {
+                            operationData.GetSpatialRecords = () => spatialMapper.Map(isoRecords, workingDatas, productAllocations);
+                        }
+                        else
+                        {
+                            operationData.GetSpatialRecords = () => DropEmptyRecordsOutsideAllocations(spatialMapper.Map(isoRecords, workingDatas, productAllocations), workingDatas, allocationWindows);
+                        }
+
                         operationData.MaxDepth = sections.Count() > 0 ? sections.Select(s => s.Depth).Max() : 0;
                         operationData.DeviceElementUses = sectionMapper.ConvertToBaseTypes(sections.ToList());
                         operationData.GetDeviceElementUses = x => operationData.DeviceElementUses.Where(s => s.Depth == x).ToList();
@@ -436,6 +446,107 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
                 return operationDatas;
             }
             return null;
+        }
+
+        private static readonly HashSet<string> _primaryRepresentationCodes = new HashSet<string>
+        {
+            "vrYieldWetMassFlow", "vrCottonWetMassFlow",
+            "vrSeedRateSeedsActual", "vrSeedRateSeedsTarget", "vrSeedRateMassActual", "vrSeedRateMassTarget",
+            "vrAppRateVolumeActual", "vrAppRateVolumeTarget", "vrAppRateMassActual", "vrAppRateMassTarget",
+            "vrTillageDepthActual", "vrTillageDepthTarget"
+        };
+
+        /// <summary>
+        /// Returns the task's device allocation (DAN) time windows for the device, or null if the task has none for it.
+        /// A device with no allocations is not filtered.
+        /// </summary>
+        private static List<TimeWindow> GetDeviceAllocationWindows(ISOTask loggedTask, ISODevice dvc)
+        {
+            var windows = loggedTask?.DeviceAllocations?
+                .Where(d => d.DeviceIdRef == dvc.DeviceId && d.AllocationStamp?.Start != null)
+                .Select(d => new TimeWindow(d.AllocationStamp.Start.Value, d.AllocationStamp.Stop))
+                .ToList();
+            return windows != null && windows.Any() ? windows : null;
+        }
+
+        /// <summary>
+        /// A device may be declared in the TASKDATA and report a constant state in the TimeLog (e.g. work state "On" with zero flow)
+        /// long after the task's device allocation (DAN) says it stopped.  Because ISO TimeLogs record values only on change,
+        /// the importer carries that state forward onto every later record.
+        /// Drop a record only when BOTH it falls outside every allocation window AND its primary working data is zero or missing.
+        /// A record that carries real primary data is always kept, even if the DAN times are wrong.
+        /// If the time zone offset or primary working data cannot be determined, records are never dropped.
+        /// </summary>
+        private IEnumerable<SpatialRecord> DropEmptyRecordsOutsideAllocations(
+            IEnumerable<SpatialRecord> records,
+            IList<WorkingData> workingDatas,
+            IList<TimeWindow> windows)
+        {
+            List<NumericWorkingData> primaryMeters = workingDatas.OfType<NumericWorkingData>()
+                .Where(w => w.Representation?.Code != null && _primaryRepresentationCodes.Contains(w.Representation.Code))
+                .ToList();
+            if (!primaryMeters.Any())
+            {
+                return records;
+            }
+
+            return records.Where(r => windows.Any(w => w.Contains(r.Timestamp, TaskDataMapper.TimezoneOffset)) || HasNonzeroPrimaryValue(r, primaryMeters));
+        }
+
+        private static bool HasNonzeroPrimaryValue(SpatialRecord record, List<NumericWorkingData> primaryMeters)
+        {
+            foreach (NumericWorkingData meter in primaryMeters)
+            {
+                var value = record.GetMeterValue(meter) as NumericRepresentationValue;
+                double? number = value?.Value?.Value;
+                if (number.HasValue && number.Value != 0d)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// A span of time during which a device is allocated to a task.  Start and Stop come from the ISO allocation stamp:
+        /// a value with a UTC designator is parsed as UTC; one without is wall-clock time like the record timestamps.
+        /// A missing Stop means the window is open-ended.
+        /// </summary>
+        private class TimeWindow
+        {
+            //Windows are padded by this much on each side.  Consecutive windows for a device are often
+            //separated by a few seconds and the stamps are not aligned to the record timestamps, so without padding
+            //an empty record in the gap would be dropped.
+            private static readonly TimeSpan Tolerance = TimeSpan.FromSeconds(5);
+
+            public TimeWindow(DateTime start, DateTime? stop)
+            {
+                Start = start;
+                Stop = stop;
+            }
+
+            public DateTime Start { get; }
+            public DateTime? Stop { get; }
+
+            /// <summary>
+            /// True if the record timestamp (device local time) falls within the window, allowing for the tolerance.
+            /// If the window is in UTC and the time zone offset is unknown we cannot compare reliably, so we return true.
+            /// </summary>
+            public bool Contains(DateTime recordTimestamp, TimeSpan? timezoneOffset)
+            {
+                DateTime recordTime = recordTimestamp;
+                if (Start.Kind == DateTimeKind.Utc)
+                {
+                    if (!timezoneOffset.HasValue)
+                    {
+                        return true;
+                    }
+                    recordTime = new DateTimeOffset(recordTimestamp.Year, recordTimestamp.Month, recordTimestamp.Day, recordTimestamp.Hour, recordTimestamp.Minute, recordTimestamp.Second, recordTimestamp.Millisecond, timezoneOffset.Value).UtcDateTime;
+                }
+
+                return recordTime >= Start - Tolerance &&
+                       (!Stop.HasValue || recordTime <= Stop.Value + Tolerance);
+            }
         }
 
         private List<List<string>> SplitElementsByProductProperties(Dictionary<string, List<ISOProductAllocation>> productAllocations, HashSet<string> loggedDeviceElementIds, ISODevice dvc)
