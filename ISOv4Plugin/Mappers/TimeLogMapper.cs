@@ -383,12 +383,6 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
                 List<OperationData> operationDatas = new List<OperationData>();
                 foreach (ISODevice dvc in loggedDeviceElementsByDevice.Keys)
                 {
-                    //When a task lists device allocations, only the devices they reference are included.
-                    if (loggedTask?.DeviceAllocations?.Any() == true && !loggedTask.DeviceAllocations.Any(d => d.DeviceIdRef == dvc.DeviceId))
-                    {
-                        continue;
-                    }
-
                     //Determine products
                     Dictionary<string, List<ISOProductAllocation>> deviceProductAllocations = GetProductAllocationsByDeviceElement(loggedTask, dvc);
 
