@@ -423,6 +423,10 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
                         {
                             //Capture the offset now: TaskDataMapper.TimezoneOffset is shared and may be changed by a later TimeLog before this is enumerated.
                             TimeSpan? timezoneOffset = TaskDataMapper.TimezoneOffset;
+                            if (!timezoneOffset.HasValue && allocationWindows.Any(w => w.Start.Kind == DateTimeKind.Utc))
+                            {
+                                TaskDataMapper.AddError($"Device allocation times for device {dvc.DeviceId} are in UTC but the time zone offset could not be determined.  Records will not be filtered by device allocation time.", dvc.DeviceId, "TimeLogMapper");
+                            }
                             operationData.GetSpatialRecords = () => DropRecordsOutsideAllocations(spatialMapper.Map(isoRecords, workingDatas, productAllocations), allocationWindows, timezoneOffset);
                         }
 
