@@ -421,7 +421,9 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
                         }
                         else
                         {
-                            operationData.GetSpatialRecords = () => DropRecordsOutsideAllocations(spatialMapper.Map(isoRecords, workingDatas, productAllocations), allocationWindows);
+                            //Capture the offset now: TaskDataMapper.TimezoneOffset is shared and may be changed by a later TimeLog before this is enumerated.
+                            TimeSpan? timezoneOffset = TaskDataMapper.TimezoneOffset;
+                            operationData.GetSpatialRecords = () => DropRecordsOutsideAllocations(spatialMapper.Map(isoRecords, workingDatas, productAllocations), allocationWindows, timezoneOffset);
                         }
 
                         operationData.MaxDepth = sections.Count() > 0 ? sections.Select(s => s.Depth).Max() : 0;
@@ -471,9 +473,9 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
         /// <summary>
         /// Drops records outside every allocation window.  Records are kept if the window is UTC and the time zone offset is unknown.
         /// </summary>
-        private IEnumerable<SpatialRecord> DropRecordsOutsideAllocations(IEnumerable<SpatialRecord> records, IList<TimeWindow> windows)
+        private IEnumerable<SpatialRecord> DropRecordsOutsideAllocations(IEnumerable<SpatialRecord> records, IList<TimeWindow> windows, TimeSpan? timezoneOffset)
         {
-            return records.Where(r => windows.Any(w => w.Contains(r.Timestamp, TaskDataMapper.TimezoneOffset)));
+            return records.Where(r => windows.Any(w => w.Contains(r.Timestamp, timezoneOffset)));
         }
 
         /// <summary>
