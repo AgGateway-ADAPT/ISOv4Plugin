@@ -11,7 +11,6 @@ using AgGateway.ADAPT.ApplicationDataModel.Common;
 using AgGateway.ADAPT.ApplicationDataModel.Equipment;
 using AgGateway.ADAPT.ApplicationDataModel.LoggedData;
 using AgGateway.ADAPT.ApplicationDataModel.Products;
-using AgGateway.ADAPT.ApplicationDataModel.Representations;
 using AgGateway.ADAPT.ApplicationDataModel.Shapes;
 using AgGateway.ADAPT.ISOv4Plugin.ExtensionMethods;
 using AgGateway.ADAPT.ISOv4Plugin.ISOEnumerations;
@@ -422,7 +421,7 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
                         }
                         else
                         {
-                            operationData.GetSpatialRecords = () => DropEmptyRecordsOutsideAllocations(spatialMapper.Map(isoRecords, workingDatas, productAllocations), workingDatas, allocationWindows);
+                            operationData.GetSpatialRecords = () => DropRecordsOutsideAllocations(spatialMapper.Map(isoRecords, workingDatas, productAllocations), allocationWindows);
                         }
 
                         operationData.MaxDepth = sections.Count() > 0 ? sections.Select(s => s.Depth).Max() : 0;
@@ -448,63 +447,33 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
             return null;
         }
 
-        private static readonly HashSet<string> _primaryRepresentationCodes = new HashSet<string>
-        {
-            "vrYieldWetMassFlow", "vrCottonWetMassFlow",
-            "vrSeedRateSeedsActual", "vrSeedRateSeedsTarget", "vrSeedRateMassActual", "vrSeedRateMassTarget",
-            "vrAppRateVolumeActual", "vrAppRateVolumeTarget", "vrAppRateMassActual", "vrAppRateMassTarget",
-            "vrTillageDepthActual", "vrTillageDepthTarget"
-        };
-
         /// <summary>
-        /// Returns the task's device allocation (DAN) time windows for the device, or null if the task has none for it.
-        /// A device with no allocations is not filtered.
+        /// Returns the task's device allocation (DAN) time windows for the device, or null if the device is not time-bounded.
+        /// A window's Stop is the ASP Stop, or Start plus Duration if there is no Stop; with neither it is open-ended.
+        /// A DAN without an ASP start leaves the device unbounded.
         /// </summary>
         private static List<TimeWindow> GetDeviceAllocationWindows(ISOTask loggedTask, ISODevice dvc)
         {
-            var windows = loggedTask?.DeviceAllocations?
-                .Where(d => d.DeviceIdRef == dvc.DeviceId && d.AllocationStamp?.Start != null)
-                .Select(d => new TimeWindow(d.AllocationStamp.Start.Value, d.AllocationStamp.Stop))
-                .ToList();
-            return windows != null && windows.Any() ? windows : null;
+            var allocations = loggedTask?.DeviceAllocations?.Where(d => d.DeviceIdRef == dvc.DeviceId).ToList();
+            if (allocations == null || !allocations.Any() || allocations.Any(d => d.AllocationStamp?.Start == null))
+            {
+                return null;
+            }
+
+            return allocations.Select(d =>
+            {
+                ISOAllocationStamp stamp = d.AllocationStamp;
+                DateTime? stop = stamp.Stop ?? (stamp.Duration.HasValue ? stamp.Start.Value.AddSeconds(stamp.Duration.Value) : (DateTime?)null);
+                return new TimeWindow(stamp.Start.Value, stop);
+            }).ToList();
         }
 
         /// <summary>
-        /// A device may be declared in the TASKDATA and report a constant state in the TimeLog (e.g. work state "On" with zero flow)
-        /// long after the task's device allocation (DAN) says it stopped.  Because ISO TimeLogs record values only on change,
-        /// the importer carries that state forward onto every later record.
-        /// Drop a record only when BOTH it falls outside every allocation window AND its primary working data is zero or missing.
-        /// A record that carries real primary data is always kept, even if the DAN times are wrong.
-        /// If the time zone offset or primary working data cannot be determined, records are never dropped.
+        /// Drops records outside every allocation window.  Records are kept if the window is UTC and the time zone offset is unknown.
         /// </summary>
-        private IEnumerable<SpatialRecord> DropEmptyRecordsOutsideAllocations(
-            IEnumerable<SpatialRecord> records,
-            IList<WorkingData> workingDatas,
-            IList<TimeWindow> windows)
+        private IEnumerable<SpatialRecord> DropRecordsOutsideAllocations(IEnumerable<SpatialRecord> records, IList<TimeWindow> windows)
         {
-            List<NumericWorkingData> primaryMeters = workingDatas.OfType<NumericWorkingData>()
-                .Where(w => w.Representation?.Code != null && _primaryRepresentationCodes.Contains(w.Representation.Code))
-                .ToList();
-            if (!primaryMeters.Any())
-            {
-                return records;
-            }
-
-            return records.Where(r => windows.Any(w => w.Contains(r.Timestamp, TaskDataMapper.TimezoneOffset)) || HasNonzeroPrimaryValue(r, primaryMeters));
-        }
-
-        private static bool HasNonzeroPrimaryValue(SpatialRecord record, List<NumericWorkingData> primaryMeters)
-        {
-            foreach (NumericWorkingData meter in primaryMeters)
-            {
-                var value = record.GetMeterValue(meter) as NumericRepresentationValue;
-                double? number = value?.Value?.Value;
-                if (number.HasValue && number.Value != 0d)
-                {
-                    return true;
-                }
-            }
-            return false;
+            return records.Where(r => windows.Any(w => w.Contains(r.Timestamp, TaskDataMapper.TimezoneOffset)));
         }
 
         /// <summary>
@@ -516,7 +485,7 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
         {
             //Windows are padded by this much on each side.  Consecutive windows for a device are often
             //separated by a few seconds and the stamps are not aligned to the record timestamps, so without padding
-            //an empty record in the gap would be dropped.
+            //an in-gap record would be dropped.
             private static readonly TimeSpan Tolerance = TimeSpan.FromSeconds(5);
 
             public TimeWindow(DateTime start, DateTime? stop)
