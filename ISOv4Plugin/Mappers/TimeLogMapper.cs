@@ -414,7 +414,22 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
 
                         //The mapper's interpolator holds per-enumeration state, so split operations must not share one.
                         SpatialRecordMapper spatialMapper = new SpatialRecordMapper(new RepresentationValueInterpolator(suppressDataInterpolation), sectionMapper, workingDataMapper, TaskDataMapper);
-                        operationData.GetSpatialRecords = () => spatialMapper.Map(isoRecords, workingDatas, productAllocations);
+                        List<TimeWindow> allocationWindows = GetDeviceAllocationWindows(loggedTask, dvc);
+                        if (allocationWindows == null)
+                        {
+                            operationData.GetSpatialRecords = () => spatialMapper.Map(isoRecords, workingDatas, productAllocations);
+                        }
+                        else
+                        {
+                            //Capture the offset now: TaskDataMapper.TimezoneOffset is shared and may be changed by a later TimeLog before this is enumerated.
+                            TimeSpan? timezoneOffset = TaskDataMapper.TimezoneOffset;
+                            if (!timezoneOffset.HasValue && allocationWindows.Any(w => w.Start.Kind == DateTimeKind.Utc))
+                            {
+                                TaskDataMapper.AddError($"Device allocation times for device {dvc.DeviceId} are in UTC but the time zone offset could not be determined.  Records will not be filtered by device allocation time.", dvc.DeviceId, "TimeLogMapper");
+                            }
+                            operationData.GetSpatialRecords = () => DropRecordsOutsideAllocations(spatialMapper.Map(isoRecords, workingDatas, productAllocations), allocationWindows, timezoneOffset);
+                        }
+
                         operationData.MaxDepth = sections.Count() > 0 ? sections.Select(s => s.Depth).Max() : 0;
                         operationData.DeviceElementUses = sectionMapper.ConvertToBaseTypes(sections.ToList());
                         operationData.GetDeviceElementUses = x => operationData.DeviceElementUses.Where(s => s.Depth == x).ToList();
@@ -436,6 +451,77 @@ namespace AgGateway.ADAPT.ISOv4Plugin.Mappers
                 return operationDatas;
             }
             return null;
+        }
+
+        /// <summary>
+        /// Returns the task's device allocation (DAN) time windows for the device, or null if the device is not time-bounded.
+        /// A window's Stop is the ASP Stop, or Start plus Duration if there is no Stop; with neither it is open-ended.
+        /// A DAN without an ASP start leaves the device unbounded.
+        /// </summary>
+        private static List<TimeWindow> GetDeviceAllocationWindows(ISOTask loggedTask, ISODevice dvc)
+        {
+            var allocations = loggedTask?.DeviceAllocations?.Where(d => d.DeviceIdRef == dvc.DeviceId).ToList();
+            if (allocations == null || !allocations.Any() || allocations.Any(d => d.AllocationStamp?.Start == null))
+            {
+                return null;
+            }
+
+            return allocations.Select(d =>
+            {
+                ISOAllocationStamp stamp = d.AllocationStamp;
+                DateTime? stop = stamp.Stop ?? (stamp.Duration.HasValue ? stamp.Start.Value.AddSeconds(stamp.Duration.Value) : (DateTime?)null);
+                return new TimeWindow(stamp.Start.Value, stop);
+            }).ToList();
+        }
+
+        /// <summary>
+        /// Drops records outside every allocation window.  Records are kept if the window is UTC and the time zone offset is unknown.
+        /// </summary>
+        private IEnumerable<SpatialRecord> DropRecordsOutsideAllocations(IEnumerable<SpatialRecord> records, IList<TimeWindow> windows, TimeSpan? timezoneOffset)
+        {
+            return records.Where(r => windows.Any(w => w.Contains(r.Timestamp, timezoneOffset)));
+        }
+
+        /// <summary>
+        /// A span of time during which a device is allocated to a task.  Start and Stop come from the ISO allocation stamp:
+        /// a value with a UTC designator is parsed as UTC; one without is wall-clock time like the record timestamps.
+        /// A missing Stop means the window is open-ended.
+        /// </summary>
+        private class TimeWindow
+        {
+            //Windows are padded by this much on each side.  Consecutive windows for a device are often
+            //separated by a few seconds and the stamps are not aligned to the record timestamps, so without padding
+            //an in-gap record would be dropped.
+            private static readonly TimeSpan Tolerance = TimeSpan.FromSeconds(5);
+
+            public TimeWindow(DateTime start, DateTime? stop)
+            {
+                Start = start;
+                Stop = stop;
+            }
+
+            public DateTime Start { get; }
+            public DateTime? Stop { get; }
+
+            /// <summary>
+            /// True if the record timestamp (device local time) falls within the window, allowing for the tolerance.
+            /// If the window is in UTC and the time zone offset is unknown we cannot compare reliably, so we return true.
+            /// </summary>
+            public bool Contains(DateTime recordTimestamp, TimeSpan? timezoneOffset)
+            {
+                DateTime recordTime = recordTimestamp;
+                if (Start.Kind == DateTimeKind.Utc)
+                {
+                    if (!timezoneOffset.HasValue)
+                    {
+                        return true;
+                    }
+                    recordTime = new DateTimeOffset(recordTimestamp.Year, recordTimestamp.Month, recordTimestamp.Day, recordTimestamp.Hour, recordTimestamp.Minute, recordTimestamp.Second, recordTimestamp.Millisecond, timezoneOffset.Value).UtcDateTime;
+                }
+
+                return recordTime >= Start - Tolerance &&
+                       (!Stop.HasValue || recordTime <= Stop.Value + Tolerance);
+            }
         }
 
         private List<List<string>> SplitElementsByProductProperties(Dictionary<string, List<ISOProductAllocation>> productAllocations, HashSet<string> loggedDeviceElementIds, ISODevice dvc)
